@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>عداد الخطوات (iPhone)</title>
+<style>
+  body{
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial;
+    margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+    background: linear-gradient(135deg,#0f2027,#203a43,#2c5364);
+    color:#fff; text-align:center; padding:24px 14px;
+  }
+  .card{
+    width:min(520px, 100%);
+    background: rgba(255,255,255,.08);
+    border:1px solid rgba(255,255,255,.14);
+    border-radius:18px;
+    padding:22px 16px;
+    backdrop-filter: blur(8px);
+  }
+  h1{margin:0 0 8px; font-size:26px}
+  .steps{font-size:64px; font-weight:800; margin:18px 0; color:#00ffcc}
+  .row{display:flex; gap:10px; justify-content:center; flex-wrap:wrap}
+  button{
+    background:#00ffcc; border:none; color:#000;
+    padding:12px 18px; font-size:16px; border-radius:12px; cursor:pointer;
+  }
+  button.secondary{background:rgba(255,255,255,.14); color:#fff; border:1px solid rgba(255,255,255,.22)}
+  button:active{transform:scale(.98)}
+  .meta{margin-top:14px; font-size:13px; opacity:.92; line-height:1.6}
+  .status{
+    margin-top:12px; padding:10px 12px; border-radius:12px;
+    background: rgba(0,0,0,.22); border:1px solid rgba(255,255,255,.14);
+    font-size:13px; text-align:right;
+    white-space:pre-line;
+  }
+  .pill{display:inline-block; padding:3px 10px; border-radius:999px; background:rgba(0,255,204,.16); border:1px solid rgba(0,255,204,.35); margin-inline-start:6px}
+  .warn{color:#ffd27d}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>🚶‍♂️ عداد الخطوات (متوافق مع iPhone)</h1>
+    <div>اضغط “تشغيل” ثم امشِ والهاتف معك</div>
+
+    <div class="steps" id="stepCount">0</div>
+
+    <div class="row">
+      <button id="btnStart" onclick="startFlow()">تشغيل</button>
+      <button class="secondary" onclick="calibrate()">معايرة الحساسية (10 ثوانٍ)</button>
+      <button class="secondary" onclick="resetSteps()">تصفير</button>
+    </div>
+
+    <div class="status" id="statusBox">الحالة: جاهز</div>
+
+    <div class="meta">
+      <div>مهم: على iPhone يجب فتح الصفحة عبر HTTPS (مثل GitHub Pages) وإعطاء إذن “Motion & Fitness”.</div>
+      <div>إذا لم تُحسب الخطوات، جرّب: رفع الحساسية عبر “معايرة”.</div>
+    </div>
+  </div>
+
+<script>
+/**
+ * iPhone notes:
+ * - iOS Safari requires a user gesture + permission for motion sensors.
+ * - Needs HTTPS.
+ * This implementation:
+ * - Requests permission (DeviceMotionEvent and DeviceOrientationEvent when available)
+ * - Uses accelerationIncludingGravity, removes gravity via high-pass filter
+ * - Detects peaks with adaptive threshold + debounce to reduce false counts
+ * - Optional calibration to set threshold based on current device/noise
+ */
+
+let steps = 0;
+let running = false;
+
+let lastStepTime = 0;
+const minStepIntervalMs = 320; // prevent double-counting
+
+// High-pass filter to isolate steps (remove gravity + slow drift)
+let hpX = 0, hpY = 0, hpZ = 0;
+let lastAX = 0, lastAY = 0, lastAZ = 0;
+const alpha = 0.90; // higher = more filtering (0.85–0.95)
+
+// Peak detection
+let threshold = 1.30; // default; will adapt + can be calibrated
+let peakArmed = true; // simple hysteresis
+
+// Adaptive baseline
+let ema = 0;          // exponential moving average of magnitude
+let emaVar = 0;       // EMA variance proxy
+const emaA = 0.06;    // smoothing for mean
+const varA = 0.03;    // smoothing for variance
+
+const statusBox = document.getElementById('statusBox');
+const stepEl = document.getElementById('stepCount');
+const btnStart = document.getElementById('btnStart');
+
+function setStatus(lines){
+  statusBox.textContent = lines;
+}
+
+function updateSteps(){
+  stepEl.textContent = steps;
+}
+
+function resetSteps(){
+  steps = 0;
+  updateSteps();
+  setStatus(`الحالة: تم التصفير\nالعتبة الحالية: ${threshold.toFixed(2)}`);
+}
+
+async function startFlow(){
+  if (running){
+    stopCounter();
+    return;
+  }
+  try {
+    await requestMotionPermissions();
+    startCounter();
+  } catch (e){
+    setStatus(`الحالة: لم يتم التشغيل\nسبب محتمل: لم يتم منح الإذن أو الصفحة ليست HTTPS.\n${String(e)}`);
+  }
+}
+
+async function requestMotionPermissions(){
+  // iOS 13+ needs explicit permission for motion sensors
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    const res = await DeviceMotionEvent.requestPermission();
+    if (res !== 'granted') throw new Error('تم رفض إذن الحركة (DeviceMotion)');
+  }
+  // Some iOS versions also gate orientation; request if available
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    const res2 = await DeviceOrientationEvent.requestPermission();
+    if (res2 !== 'granted') {
+      // Orientation is optional for step counting; don't hard-fail.
+      setStatus('ملاحظة: تم رفض إذن الاتجاه (Orientation) — لا مشكلة غالبًا.');
+    }
+  }
+}
+
+function startCounter(){
+  if (running) return;
+  running = true;
+  btnStart.textContent = 'إيقاف';
+  setStatus(`الحالة: يعمل ✅\nالعتبة الحالية: ${threshold.toFixed(2)}\nنصيحة: امشِ 5–10 ثوانٍ لتثبيت القراءة.`);
+
+  // Reset filters
+  hpX = hpY = hpZ = 0;
+  lastAX = lastAY = lastAZ = 0;
+  ema = 0; emaVar = 0;
+  peakArmed = true;
+
+  window.addEventListener('devicemotion', onMotion, { passive: true });
+}
+
+function stopCounter(){
+  running = false;
+  btnStart.textContent = 'تشغيل';
+  window.removeEventListener('devicemotion', onMotion);
+  setStatus(`الحالة: متوقف ⏸️\nالعتبة الحالية: ${threshold.toFixed(2)}\nالخطوات: ${steps}`);
+}
+
+function onMotion(event){
+  // Prefer accelerationIncludingGravity because some devices provide more stable data here.
+  const acc = event.accelerationIncludingGravity || event.acceleration;
+  if (!acc) {
+    setStatus('الحالة: لا توجد بيانات حركة من الهاتف.\nتأكد من الإذن و HTTPS.');
+    return;
+  }
+
+  // Handle null values
+  const ax = (acc.x ?? 0);
+  const ay = (acc.y ?? 0);
+  const az = (acc.z ?? 0);
+
+  // High-pass filter (simple)
+  // hp = alpha*(hp + current - last)
+  hpX = alpha * (hpX + ax - lastAX);
+  hpY = alpha * (hpY + ay - lastAY);
+  hpZ = alpha * (hpZ + az - lastAZ);
+
+  lastAX = ax; lastAY = ay; lastAZ = az;
+
+  // Magnitude of high-passed acceleration (step-like jolts)
+  const mag = Math.sqrt(hpX*hpX + hpY*hpY + hpZ*hpZ);
+
+  // Adaptive stats for auto-thresholding
+  ema = ema + emaA * (mag - ema);
+  const diff = mag - ema;
+  emaVar = emaVar + varA * ((diff*diff) - emaVar);
+  const sigma = Math.sqrt(Math.max(emaVar, 1e-6));
+
+  // Dynamic threshold: base + scaled noise, but keep within sensible bounds
+  const dyn = Math.min(3.2, Math.max(0.9, 0.85 + 2.2 * sigma));
+  const usedThreshold = Math.max(threshold, dyn);
+
+  // Peak detection with hysteresis + debounce
+  const now = performance.now();
+
+  // Arm when signal drops below (threshold * 0.55) to avoid multiple counts in one step
+  if (!peakArmed && mag < usedThreshold * 0.55){
+    peakArmed = true;
+  }
+
+  if (peakArmed && mag > usedThreshold){
+    if (now - lastStepTime > minStepIntervalMs){
+      steps++;
+      lastStepTime = now;
+      updateSteps();
+      peakArmed = false;
+
+      // Occasional status refresh (lightweight)
+      if (steps % 5 === 0){
+        setStatus(`الحالة: يعمل ✅\nالعتبة اليدوية: ${threshold.toFixed(2)}\nالعتبة المستخدمة الآن: ${usedThreshold.toFixed(2)}\nالخطوات: ${steps}`);
+      }
+    }
+  }
+}
+
+// Calibration: sample magnitude for 10 seconds while user walks normally
+let calibrating = false;
+async function calibrate(){
+  if (calibrating) return;
+  try {
+    await requestMotionPermissions();
+  } catch (e){
+    setStatus(`لا يمكن المعايرة بدون إذن حركة و HTTPS.\n${String(e)}`);
+    return;
+  }
+
+  calibrating = true;
+  setStatus('المعايرة: امشِ طبيعيًا لمدة 10 ثوانٍ...');
+  const samples = [];
+
+  // Temporary listener
+  let tmpHpX=0,tmpHpY=0,tmpHpZ=0, tmpLastAX=0,tmpLastAY=0,tmpLastAZ=0;
+
+  function tmpHandler(ev){
+    const a = ev.accelerationIncludingGravity || ev.acceleration;
+    if (!a) return;
+    const x=(a.x ?? 0), y=(a.y ?? 0), z=(a.z ?? 0);
+    tmpHpX = alpha * (tmpHpX + x - tmpLastAX);
+    tmpHpY = alpha * (tmpHpY + y - tmpLastAY);
+    tmpHpZ = alpha * (tmpHpZ + z - tmpLastAZ);
+    tmpLastAX=x; tmpLastAY=y; tmpLastAZ=z;
+    const m = Math.sqrt(tmpHpX*tmpHpX + tmpHpY*tmpHpY + tmpHpZ*tmpHpZ);
+    if (Number.isFinite(m)) samples.push(m);
+  }
+
+  window.addEventListener('devicemotion', tmpHandler, { passive:true });
+
+  await new Promise(r => setTimeout(r, 10000));
+
+  window.removeEventListener('devicemotion', tmpHandler);
+  calibrating = false;
+
+  if (samples.length < 50){
+    setStatus('المعايرة: لم تصل بيانات كافية.\nتأكد من الإذن و HTTPS وجرّب مرة أخرى.');
+    return;
+  }
+
+  // Compute a robust threshold: median + 2.5*MAD (approx) then clamp
+  samples.sort((a,b)=>a-b);
+  const mid = Math.floor(samples.length/2);
+  const median = samples.length % 2 ? samples[mid] : (samples[mid-1]+samples[mid])/2;
+
+  const absDevs = samples.map(v => Math.abs(v - median)).sort((a,b)=>a-b);
+  const madMid = Math.floor(absDevs.length/2);
+  const mad = absDevs.length % 2 ? absDevs[madMid] : (absDevs[madMid-1]+absDevs[madMid])/2;
+
+  // Convert MAD to sigma-ish (MAD*1.4826) and set threshold
+  const sigmaEst = mad * 1.4826;
+  let newTh = median + 2.6 * sigmaEst;
+
+  // Safety clamps
+  newTh = Math.min(3.5, Math.max(1.0, newTh));
+
+  threshold = newTh;
+
+  setStatus(`تمت المعايرة ✅\nالعتبة الجديدة: ${threshold.toFixed(2)}\nيمكنك الآن الضغط على “تشغيل”.`);
+}
+
+// Helpful initial hint for iPhone users
+(function(){
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+  const isSecure = window.isSecureContext;
+  if (isIOS && !isSecure){
+    setStatus('تنبيه ⚠️\nأنت على iPhone لكن الصفحة ليست HTTPS.\nلن يعمل مستشعر الحركة إلا عبر HTTPS (مثل GitHub Pages).');
+  } else {
+    setStatus('الحالة: جاهز\nاضغط “تشغيل” وامنح إذن الحركة.');
+  }
+})();
+</script>
+</body>
+</html>
